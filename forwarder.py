@@ -228,12 +228,27 @@ async def _keep_alive(user_id: int, client: TelegramClient) -> None:
 
 
 async def start_client(user_id: int, session: str) -> bool:
-    """Connect a user's client from a stored session and attach the handler."""
+    """Connect a user's client from a stored session and attach the handler.
+
+    Handlers are only registered once the client has successfully connected
+    and is authorized — any failure (including things like
+    AuthKeyDuplicatedError) is caught here so a broken session can never be
+    left half-registered with live event handlers.
+    """
     if user_id in clients:
         return True
     client = build_client(session)
-    await client.connect()
-    if not await client.is_user_authorized():
+    try:
+        await client.connect()
+        authorized = await client.is_user_authorized()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("userbot %s failed to connect: %s", user_id, exc)
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+    if not authorized:
         await client.disconnect()
         return False
     client.add_event_handler(_make_handler(user_id), events.NewMessage())
@@ -260,13 +275,28 @@ async def stop_client(user_id: int) -> None:
 
 
 async def resume_all() -> None:
-    """On startup, reconnect every authorized user's client."""
+    """On startup, reconnect every authorized user's client.
+
+    Users with no saved session are skipped. `start_client()` only registers
+    event handlers once its client is connected and authorized, so a failed
+    reconnection (e.g. AuthKeyDuplicatedError) can never leave an orphaned
+    handler behind that would cause duplicate responses to the same message.
+    """
     for user in db.all_authorized_users():
-        if user["session"]:
-            try:
-                await start_client(user["user_id"], user["session"])
-            except Exception as exc:  # noqa: BLE001
-                log.warning("could not resume %s: %s", user["user_id"], exc)
+        user_id = user["user_id"]
+        session = user["session"]
+        if not session:
+            log.info("skipping resume for %s: no saved session", user_id)
+            continue
+        try:
+            ok = await start_client(user_id, session)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not resume %s: %s", user_id, exc)
+            continue
+        if ok:
+            log.info("resumed userbot for %s", user_id)
+        else:
+            log.warning("could not resume %s: session invalid or unauthorized", user_id)
 
 
 async def resolve_chat(user_id: int, raw: str):
