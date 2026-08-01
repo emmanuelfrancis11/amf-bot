@@ -16,6 +16,7 @@ from telethon.errors import (
     PhoneCodeInvalidError,
     PhoneCodeExpiredError,
     PasswordHashInvalidError,
+    AuthKeyDuplicatedError,
 )
 
 import config
@@ -852,10 +853,67 @@ def _parse_id(text: str):
 
 
 # --------------------------------------------------------------- startup
+SESSION_PATH = os.path.join(config.DATA_DIR, "amf_bot_session.session")
+
+INITIAL_BACKOFF = 5  # seconds
+MAX_RETRIES = 8
+
+
+def _remove_session_file() -> None:
+    """Delete the (possibly corrupted / blacklisted) bot session file."""
+    try:
+        if os.path.exists(SESSION_PATH):
+            os.remove(SESSION_PATH)
+            log.warning("Removed session file at %s", SESSION_PATH)
+    except OSError as exc:  # noqa: BLE001
+        log.error("Failed to remove session file %s: %s", SESSION_PATH, exc)
+
+
+async def _start_bot_with_retry() -> bool:
+    """Start the bot client with exponential backoff on auth failures.
+
+    Returns True if the bot started successfully, False if it exhausted
+    all retries and should exit gracefully.
+    """
+    delay = INITIAL_BACKOFF
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            await bot.start(bot_token=config.BOT_TOKEN)
+            return True
+        except AuthKeyDuplicatedError as exc:
+            log.error(
+                "AuthKeyDuplicatedError on attempt %d/%d: %s. "
+                "The session was likely used from another IP; removing it.",
+                attempt, MAX_RETRIES, exc,
+            )
+            _remove_session_file()
+        except Exception as exc:  # noqa: BLE001
+            log.error(
+                "Failed to start bot on attempt %d/%d: %s", attempt, MAX_RETRIES, exc
+            )
+
+        if attempt == MAX_RETRIES:
+            break
+
+        log.warning("Retrying bot start in %d seconds...", delay)
+        await asyncio.sleep(delay)
+        delay *= 2
+
+    log.error(
+        "Exhausted %d retries starting the bot. Exiting gracefully instead of "
+        "crash-looping.", MAX_RETRIES,
+    )
+    return False
+
+
 async def main():
     config.validate()
     db.connect()
-    await bot.start(bot_token=config.BOT_TOKEN)
+
+    started = await _start_bot_with_retry()
+    if not started:
+        return
+
     await bot(functions.bots.SetBotCommandsRequest(
         scope=BotCommandScopeDefault(),
         lang_code="",
